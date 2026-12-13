@@ -90,7 +90,7 @@ export async function getVoxCpmAudio(
   signal?: AbortSignal,
 ): Promise<Buffer> {
   const url = `${getVoxCpmServiceUrl()}/tts`;
-  const timeoutSignal = AbortSignal.timeout(25000);
+  const timeoutSignal = AbortSignal.timeout(60000);
   const combinedSignal = signal
     ? AbortSignal.any([signal, timeoutSignal])
     : timeoutSignal;
@@ -101,8 +101,8 @@ export async function getVoxCpmAudio(
     body: JSON.stringify({
       text,
       voice_id: voiceId,
-      cfg_value: 2.0,
-      inference_timesteps: 10,
+      cfg_value: 1.8,
+      inference_timesteps: 4,
     }),
     signal: combinedSignal,
   });
