@@ -364,6 +364,7 @@ export async function* streamAIReplyWithFallback(
     tool_results?: any[];
   }[],
   signal?: AbortSignal,
+  onToolStart?: (toolName: string) => void,
 ): AsyncGenerator<string, void, unknown> {
   const candidateKeys = await getCandidateKeys(undefined, (assistant as any)?.user_id);
 
@@ -380,7 +381,8 @@ CRITICAL VOICE CONVERSATION INSTRUCTIONS:
 4. DIGIT & NUMBER FORMATTING:
    - When speaking any phone number or code, NEVER use commas, semicolons, dashes, or periods between individual digits (NEVER "9, 8, 7, 6" or "9; 8; 7").
    - Speak digits smoothly in natural pairs or whole numbers without punctuation (e.g. "98 20 12 34 56").
-5. BOOKING COMPLETION: When you have the requested service, date, time, and name, call 'book_appointment' to confirm the booking in the system.`;
+5. BOOKING COMPLETION: When you have the requested service, date, time, and name, call 'book_appointment' to confirm the booking in the system.
+6. NATURAL CONVERSATIONAL FLOW: Start confirmations or transitions naturally like a human (e.g. "Okay, sure!", "Got it!", "Alright, let me check that.") and keep sentences short so the first spoken clause starts immediately.`;
 
   // All built-in and domain actions available to conversational voice AI
   const defaultActionTools = getAllActionTools();
@@ -597,6 +599,9 @@ CRITICAL VOICE CONVERSATION INSTRUCTIONS:
           // Execute tools
           const toolResults = [];
           for (const tc of parsedToolCalls) {
+            if (onToolStart) {
+              try { onToolStart(tc.name); } catch {}
+            }
             console.log(`[AiKeyPool] Executing tool '${tc.name}' with input:`, JSON.stringify(tc.input));
             const resultStr = await executeTool(
               tc.name,

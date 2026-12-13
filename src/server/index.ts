@@ -13,6 +13,7 @@ if (typeof (globalThis as any).WebSocket === "undefined") {
 }
 
 import { supabaseAdmin, getDefaultAssistantId, setDefaultAssistantId } from "./supabase";
+import { getTelephonyCredentials } from "./twilioClient";
 
 import { handleTwilioVoiceWebhook } from "./routes/twilioWebhook";
 import { handleMediaStream } from "./mediaStream/handler";
@@ -142,6 +143,109 @@ app.post("/api/settings/default-agent", requireUser, async (req: any, res) => {
     res.json({ success: true, default_assistant_id: assistant_id });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Telephony BYOC Settings API (uses supabaseAdmin to avoid RLS/PK collisions)
+app.get("/api/settings/telephony", requireUser, async (req: any, res) => {
+  try {
+    const creds = await getTelephonyCredentials(req.userId);
+    res.json({
+      telephony_provider: creds.provider,
+      telephony_account_sid: creds.accountSid,
+      telephony_auth_token: creds.authToken,
+      telephony_phone_number: creds.phoneNumber,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/settings/telephony", requireUser, async (req: any, res) => {
+  try {
+    const userId = req.userId;
+    const {
+      telephony_provider = "twilio",
+      telephony_account_sid = null,
+      telephony_auth_token = null,
+      telephony_phone_number = null,
+    } = req.body || {};
+
+    const payload = {
+      telephony_provider,
+      telephony_account_sid: telephony_account_sid?.trim() || null,
+      telephony_auth_token: telephony_auth_token?.trim() || null,
+      telephony_phone_number: telephony_phone_number?.trim() || null,
+    };
+
+    const db = supabaseAdmin as any;
+    const { data: userRow } = await db
+      .from("business_profiles")
+      .select("id")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (userRow) {
+      const { error } = await db.from("business_profiles").update(payload).eq("id", userRow.id);
+      if (error) throw error;
+    } else {
+      const { data: singletonRow } = await db
+        .from("business_profiles")
+        .select("id")
+        .eq("id", 1)
+        .maybeSingle();
+
+      if (singletonRow) {
+        const { error } = await db
+          .from("business_profiles")
+          .update({ user_id: userId, ...payload })
+          .eq("id", 1);
+        if (error) throw error;
+      } else {
+        const { error } = await db.from("business_profiles").insert({ user_id: userId, ...payload });
+        if (error) throw error;
+      }
+    }
+
+    // Keep app_settings (id=1) in sync if present so it never overrides with stale credentials
+    try {
+      await db.from("app_settings").update(payload).eq("id", 1);
+    } catch {
+      // ignore if app_settings doesn't have these columns
+    }
+
+    // Ensure phone_numbers table has the new number registered
+    const cleanNumber = payload.telephony_phone_number;
+    if (cleanNumber) {
+      const { data: existingPhone } = await db
+        .from("phone_numbers")
+        .select("id")
+        .eq("phone_number", cleanNumber)
+        .eq("user_id", userId)
+        .maybeSingle();
+
+      if (!existingPhone) {
+        const { data: firstAssistant } = await db
+          .from("assistants")
+          .select("id")
+          .eq("user_id", userId)
+          .limit(1)
+          .maybeSingle();
+
+        await db.from("phone_numbers").insert({
+          label: `${telephony_provider.toUpperCase()} Outbound Line`,
+          phone_number: cleanNumber,
+          provider: telephony_provider,
+          assistant_id: firstAssistant?.id || null,
+          user_id: userId,
+        });
+      }
+    }
+
+    res.json({ success: true });
+  } catch (err: any) {
+    console.error("[Settings:Telephony] Save failed:", err);
+    res.status(500).json({ error: err.message || "Failed to save telephony credentials" });
   }
 });
 

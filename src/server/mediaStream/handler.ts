@@ -9,10 +9,17 @@ import {
   updateCallStatus,
   getAssistantQAs,
   getAssistantKBDocuments,
+  supabaseAdmin,
   Assistant,
   Tool,
 } from "../supabase";
 import { finalizeCall } from "../actions/postCall";
+import {
+  getCachedFillerMulaw,
+  warmFillerCache,
+  fillerKeyForTool,
+  FillerKey,
+} from "./fillerCache";
 
 const transcriptionClients = new Map<string, Set<WebSocket>>();
 
@@ -130,7 +137,7 @@ export function sanitizeDigitSpeech(text: string): string {
  * Protects numbers, telephone digits, and dates from being sliced mid-sequence.
  * Returns [completedSentences, remainder].
  */
-export function extractSentences(buffer: string): [string[], string] {
+export function extractSentences(buffer: string, minClauseChars: number = 24): [string[], string] {
   // Pre-clean comma/semicolon-separated digits in the buffer so they are never sliced mid-number
   const cleanBuffer = buffer.replace(/([0-9०-९])\s*[,;\-–—]\s*(?=[0-9०-९])/g, "$1 ");
 
@@ -146,10 +153,10 @@ export function extractSentences(buffer: string): [string[], string] {
     const potentialSentence = cleanBuffer.substring(lastIndex, match.index + match[0].length).trim();
 
     // If it's a clause break (comma or semicolon):
-    // 1. Must accumulate at least 24 characters so speech clauses are natural and not choppy
+    // 1. Must accumulate at least minClauseChars so speech clauses are natural and not choppy
     // 2. Must not end with a digit to prevent breaking numbers
     if (isClauseBreak) {
-      if (potentialSentence.length < 24) {
+      if (potentialSentence.length < minClauseChars) {
         continue;
       }
       if (/[\d०-९]\s*[,;]?$/.test(potentialSentence)) {
@@ -168,6 +175,25 @@ export function extractSentences(buffer: string): [string[], string] {
 }
 
 /**
+ * Send a pre-encoded mulaw buffer to Twilio.
+ */
+function sendMulawToTwilio(
+  ws: WebSocket,
+  streamSid: string,
+  mulawBuffer: Buffer,
+): number {
+  if (ws.readyState !== WebSocket.OPEN || !streamSid) return 0;
+  ws.send(
+    JSON.stringify({
+      event: "media",
+      streamSid,
+      media: { payload: mulawBuffer.toString("base64") },
+    }),
+  );
+  return Math.round((mulawBuffer.length * 1000) / 8000);
+}
+
+/**
  * Send a PCM buffer as mulaw audio to Twilio.
  */
 function sendAudioToTwilio(
@@ -175,17 +201,23 @@ function sendAudioToTwilio(
   streamSid: string,
   pcmBuffer: Buffer,
 ): number {
-  const mulawBuffer = linearPCMToMulaw(pcmBuffer);
-  const base64Audio = mulawBuffer.toString("base64");
-  ws.send(
-    JSON.stringify({
-      event: "media",
-      streamSid,
-      media: { payload: base64Audio },
-    }),
-  );
-  // Return expected playback duration in ms
-  return Math.round((mulawBuffer.length * 1000) / 8000);
+  return sendMulawToTwilio(ws, streamSid, linearPCMToMulaw(pcmBuffer));
+}
+
+const GREETING_ONLY_RE = /^(hello+|hi+|hey+|hlo+|haan+|han+|ji+|yes+|namaste+|namaskar+)[\s.,!?]*$/i;
+const PASSIVE_BACKCHANNEL_RE = /^(ok+|okay+|haan+|han+|hmm+|hm+|uh[\s-]?huh|mm[\s-]?hmm|right|sure|yes|yeah|yep|ji+|theek\s*hai|thik\s*hai|accha+|acha+)[\s.,!?]*$/i;
+const STOP_INTENT_RE = /\b(wait|stop|hold\s+on|excuse\s+me|ruko|suno|ek\s+minute)\b/i;
+
+function isGreetingOnly(text: string): boolean {
+  return GREETING_ONLY_RE.test(text.trim());
+}
+
+function isPassiveBackchannel(text: string): boolean {
+  return PASSIVE_BACKCHANNEL_RE.test(text.trim());
+}
+
+function hasStopIntent(text: string): boolean {
+  return STOP_INTENT_RE.test(text.trim());
 }
 
 export function handleMediaStream(ws: WebSocket) {
@@ -227,14 +259,14 @@ export function handleMediaStream(ws: WebSocket) {
     }
 
     if (deepgramStream) {
-      try { deepgramStream.close(); } catch (e) {}
+      try { deepgramStream.close(); } catch (e) { }
     }
 
     if (callSid) {
       const durationSeconds = Math.round((Date.now() - callStartTime) / 1000);
       updateCallStatus(callSid, durationSeconds, "resolved");
       if ((assistant as any)?.user_id) {
-        finalizeCall(callSid, (assistant as any).user_id).catch(() => {});
+        finalizeCall(callSid, (assistant as any).user_id).catch(() => { });
       }
     }
 
@@ -242,6 +274,7 @@ export function handleMediaStream(ws: WebSocket) {
   };
 
   let aiSpeakingStartTime = 0;
+  let greetingPhaseUntil = 0;
 
   const interruptAI = (callerText?: string) => {
     if (!isAISpeaking && !activeAbortController) return;
@@ -253,8 +286,14 @@ export function handleMediaStream(ws: WebSocket) {
       return;
     }
 
+    // Ignore passive backchannels ("ok", "haan", "hmm", "yes") while AI is speaking
+    if (callerText && isPassiveBackchannel(callerText) && !hasStopIntent(callerText)) {
+      console.log(`[MediaStream] Ignoring passive backchannel ("${callerText}") during AI playback.`);
+      return;
+    }
+
     // Ignore very brief single-word background noise or coughs during AI playback
-    if (callerText && callerText.trim().length < 4) {
+    if (callerText && callerText.trim().length < 4 && !hasStopIntent(callerText)) {
       console.log(`[MediaStream] Ignoring brief utterance ("${callerText}") during AI playback.`);
       return;
     }
@@ -279,69 +318,113 @@ export function handleMediaStream(ws: WebSocket) {
   };
 
   /**
-   * Sentence-level streaming pipeline.
-   * Fires TTS immediately for each sentence as it arrives from the LLM.
-   * This cuts Time-To-First-Audio from ~10s to ~1-2s.
+   * Parallel ordered sentence-level streaming pipeline.
+   * Fires TTS synthesis immediately as each sentence arrives (without blocking LLM streaming),
+   * and plays synthesized audio chunks to Twilio in strict order.
    */
   async function streamReplyWithSentencePipeline(
     replyGenerator: AsyncGenerator<string, void, unknown>,
     controller: AbortController,
     label: string,
+    onFirstAudio?: () => void,
   ): Promise<string> {
     let textBuffer = "";
     let fullReplyText = "";
     let totalPlaybackMs = 0;
     let sentenceIndex = 0;
+    let firstSentenceExtracted = false;
+    let notifiedFirstAudio = false;
 
-    const speakSentence = async (sentence: string) => {
+    const ttsQueue: Promise<{ text: string; pcmBuffer: Buffer | null }>[] = [];
+    let producerDone = false;
+    let wakeConsumer: (() => void) | null = null;
+
+    const enqueueSentence = (sentence: string) => {
       if (controller.signal.aborted || callEnded) return;
-      // Sanitize phone numbers and numbers: remove commas, semicolons between digits
       const sanitized = sanitizeDigitSpeech(sentence);
       if (!sanitized) return;
 
-      console.log(`[AI] ${label} sentence ${++sentenceIndex}: "${sanitized}"`);
-      isAISpeaking = true;
-      if (!aiSpeakingStartTime) aiSpeakingStartTime = Date.now();
+      const idx = ++sentenceIndex;
+      console.log(`[AI] ${label} TTS queued (${idx}): "${sanitized}"`);
 
-      try {
-        const pcmBuffer = await getElevenLabsVoiceStream(
-          sanitized,
-          assistant!.voice_id,
-          controller.signal,
-          (assistant as any).language,
-        );
+      const synthPromise = getElevenLabsVoiceStream(
+        sanitized,
+        assistant!.voice_id,
+        controller.signal,
+        (assistant as any).language,
+      )
+        .then((pcmBuffer) => ({ text: sanitized, pcmBuffer }))
+        .catch((err: any) => {
+          if (err.name !== "AbortError" && !controller.signal.aborted) {
+            console.warn(`[TTS] Error for sentence ${idx}: ${err.message}`);
+          }
+          return { text: sanitized, pcmBuffer: null };
+        });
 
-        if (controller.signal.aborted || callEnded) return;
+      ttsQueue.push(synthPromise);
+      if (wakeConsumer) {
+        wakeConsumer();
+        wakeConsumer = null;
+      }
+    };
 
-        const playbackMs = sendAudioToTwilio(ws, streamSid, pcmBuffer);
-        totalPlaybackMs += playbackMs;
-      } catch (err: any) {
-        if (err.name !== "AbortError" && !controller.signal.aborted) {
-          console.warn(`[TTS] Error for sentence: ${err.message}`);
+    const drainPlaybackQueue = async () => {
+      let cursor = 0;
+      while (!controller.signal.aborted && !callEnded) {
+        if (cursor < ttsQueue.length) {
+          const item = await ttsQueue[cursor++];
+          if (controller.signal.aborted || callEnded) break;
+          if (item.pcmBuffer && item.pcmBuffer.length > 0) {
+            if (!notifiedFirstAudio) {
+              notifiedFirstAudio = true;
+              if (onFirstAudio) onFirstAudio();
+            }
+            isAISpeaking = true;
+            if (!aiSpeakingStartTime) aiSpeakingStartTime = Date.now();
+            const playbackMs = sendAudioToTwilio(ws, streamSid, item.pcmBuffer);
+            totalPlaybackMs += playbackMs;
+          }
+        } else if (producerDone) {
+          break;
+        } else {
+          await new Promise<void>((resolve) => {
+            wakeConsumer = resolve;
+          });
         }
       }
     };
 
-    // Stream chunks from LLM, fire TTS per sentence boundary
-    for await (const chunk of replyGenerator) {
-      if (controller.signal.aborted) break;
-      textBuffer += chunk;
-      fullReplyText += chunk;
+    const consumerPromise = drainPlaybackQueue();
 
-      const [sentences, remaining] = extractSentences(textBuffer);
-      textBuffer = remaining;
-
-      for (const sentence of sentences) {
-        await speakSentence(sentence);
+    // Stream chunks from LLM, queuing TTS immediately per sentence/clause boundary
+    try {
+      for await (const chunk of replyGenerator) {
         if (controller.signal.aborted) break;
+        textBuffer += chunk;
+        fullReplyText += chunk;
+
+        const minClause = firstSentenceExtracted ? 24 : 14;
+        const [sentences, remaining] = extractSentences(textBuffer, minClause);
+        textBuffer = remaining;
+
+        for (const sentence of sentences) {
+          firstSentenceExtracted = true;
+          enqueueSentence(sentence);
+        }
+      }
+
+      if (!controller.signal.aborted && textBuffer.trim()) {
+        enqueueSentence(textBuffer);
+      }
+    } finally {
+      producerDone = true;
+      if (wakeConsumer) {
+        wakeConsumer();
+        wakeConsumer = null;
       }
     }
 
-    // Flush any remaining text (no trailing punctuation)
-    if (!controller.signal.aborted && textBuffer.trim()) {
-      await speakSentence(textBuffer);
-      fullReplyText = fullReplyText; // already accumulated
-    }
+    await consumerPromise;
 
     // Set timer for when AI finishes speaking
     if (!controller.signal.aborted && totalPlaybackMs > 0) {
@@ -422,15 +505,15 @@ export function handleMediaStream(ws: WebSocket) {
               ...assistant,
               first_message: normalizedName
                 ? assistant.first_message
-                    .replace(/\{name\}/gi, normalizedName)
-                    .replace(/\[name\]/gi, normalizedName)
-                    .replace(/\(name\)/gi, normalizedName)
+                  .replace(/\{name\}/gi, normalizedName)
+                  .replace(/\[name\]/gi, normalizedName)
+                  .replace(/\(name\)/gi, normalizedName)
                 : assistant.first_message
-                    .replace(/\{name\}/gi, "there")
-                    .replace(/\[name\]/gi, "there")
-                    .replace(/\(name\)/gi, "there")
-                    .replace(/\s+/g, " ")
-                    .trim(),
+                  .replace(/\{name\}/gi, "there")
+                  .replace(/\[name\]/gi, "there")
+                  .replace(/\(name\)/gi, "there")
+                  .replace(/\s+/g, " ")
+                  .trim(),
             };
           }
         }
@@ -444,10 +527,10 @@ export function handleMediaStream(ws: WebSocket) {
             getAssistantKBDocuments(assistantId),
             (assistant as any)?.user_id
               ? (supabaseAdmin as any)
-                  .from("services")
-                  .select("name, price, duration_minutes, description")
-                  .eq("user_id", (assistant as any).user_id)
-                  .eq("is_active", true)
+                .from("services")
+                .select("name, price, duration_minutes, description")
+                .eq("user_id", (assistant as any).user_id)
+                .eq("is_active", true)
               : Promise.resolve({ data: [] }),
           ]);
           cachedQAs = qas;
@@ -471,15 +554,21 @@ export function handleMediaStream(ws: WebSocket) {
           console.error("[MediaStream] Error loading DB context:", dbErr);
         }
 
+        // Pre-warm short conversational filler clips in background for instant (<1ms) playback
+        warmFillerCache(assistant.voice_id, (assistant as any).language);
+
         // Push initial first message
         if (assistant.first_message) {
           conversationHistory.push({ speaker: "ai", text: assistant.first_message });
           const firstMsg = assistant.first_message;
+          // Protect greeting from caller's initial "Hello?" for the first 3.2s
+          greetingPhaseUntil = Date.now() + 3200;
 
           setTimeout(async () => {
+            if (callEnded) return;
             try {
               console.log(`[AI] Speaking first message: "${firstMsg}"`);
-              saveCallTranscriptTurn(callSid, "ai", firstMsg, turnIndex++).catch(() => {});
+              saveCallTranscriptTurn(callSid, "ai", firstMsg, turnIndex++).catch(() => { });
               broadcastTranscription(callSid, "ai", firstMsg);
 
               const firstMsgController = new AbortController();
@@ -495,6 +584,7 @@ export function handleMediaStream(ws: WebSocket) {
               );
               if (!firstMsgController.signal.aborted && !callEnded) {
                 const playbackMs = sendAudioToTwilio(ws, streamSid, pcmBuffer);
+                greetingPhaseUntil = Date.now() + Math.min(playbackMs, 2500);
                 if (playbackEndTimer) clearTimeout(playbackEndTimer);
                 playbackEndTimer = setTimeout(() => {
                   if (activeAbortController === firstMsgController) {
@@ -507,7 +597,7 @@ export function handleMediaStream(ws: WebSocket) {
             } catch (err) {
               console.error("[MediaStream] Error playing first message:", err);
             }
-          }, 1000);
+          }, 250);
         }
 
         // 8-minute max call duration
@@ -525,11 +615,28 @@ export function handleMediaStream(ws: WebSocket) {
           const handleCallerFinalUtterance = async (fullText: string) => {
             if (callEnded || !assistant) return;
             const cleanedText = sanitizeDigitSpeech(fullText);
+            if (!cleanedText) return;
             console.log(`[Caller] Says (final turn): "${cleanedText}"`);
+
+            // Greeting-phase guard: if caller just says "Hello?" / "Hi" while intro is starting/playing,
+            // do NOT interrupt first_message or trigger a duplicate LLM intro.
+            if (Date.now() < greetingPhaseUntil && isGreetingOnly(cleanedText)) {
+              console.log(`[Caller] Greeting ("${cleanedText}") during intro phase — letting first_message finish.`);
+              saveCallTranscriptTurn(callSid, "caller", cleanedText, turnIndex++).catch(() => { });
+              conversationHistory.push({ speaker: "caller", text: cleanedText });
+              broadcastTranscription(callSid, "caller", cleanedText);
+              return;
+            }
+
+            // Passive backchannel guard: "ok", "haan", "hmm" while AI is speaking shouldn't cut AI off
+            if (isAISpeaking && isPassiveBackchannel(cleanedText) && !hasStopIntent(cleanedText)) {
+              console.log(`[Caller] Passive backchannel ("${cleanedText}") — continuing AI speech.`);
+              return;
+            }
 
             interruptAI(cleanedText);
 
-            saveCallTranscriptTurn(callSid, "caller", cleanedText, turnIndex++).catch(() => {});
+            saveCallTranscriptTurn(callSid, "caller", cleanedText, turnIndex++).catch(() => { });
             conversationHistory.push({ speaker: "caller", text: cleanedText });
             broadcastTranscription(callSid, "caller", cleanedText);
 
@@ -561,7 +668,7 @@ export function handleMediaStream(ws: WebSocket) {
                 isAISpeaking = true;
                 aiSpeakingStartTime = Date.now();
                 console.log(`[AI] Cache Answer: "${matchedAnswer}"`);
-                saveCallTranscriptTurn(callSid, "ai", matchedAnswer, turnIndex++).catch(() => {});
+                saveCallTranscriptTurn(callSid, "ai", matchedAnswer, turnIndex++).catch(() => { });
                 broadcastTranscription(callSid, "ai", matchedAnswer);
                 conversationHistory.push({ speaker: "ai", text: matchedAnswer });
 
@@ -621,19 +728,49 @@ export function handleMediaStream(ws: WebSocket) {
                 (assistant as any).active_call_id = callSid;
               }
 
+              let hasSpokenAudio = false;
+              let fillerPlayed = false;
+
+              const playFillerIfSilent = (key: FillerKey) => {
+                if (hasSpokenAudio || fillerPlayed || turnController.signal.aborted || callEnded) return;
+                const mulaw = getCachedFillerMulaw(key, assistant?.voice_id, (assistant as any)?.language);
+                if (mulaw && mulaw.length > 0) {
+                  fillerPlayed = true;
+                  isAISpeaking = true;
+                  if (!aiSpeakingStartTime) aiSpeakingStartTime = Date.now();
+                  console.log(`[AI] Playing instant filler (${key})`);
+                  sendMulawToTwilio(ws, streamSid, mulaw);
+                }
+              };
+
+              // If LLM takes > 750ms before first spoken audio, play a subtle natural filler ("Umm, one moment.")
+              const latencyFillerTimer = setTimeout(() => {
+                playFillerIfSilent("thinking");
+              }, 750);
+
               const replyGenerator = getAIReplyStream(
                 assistant,
                 tools,
                 generationHistory,
                 turnController.signal,
+                (toolName) => {
+                  // Instant feedback for scheduling / DB tools so caller never hears dead silence
+                  clearTimeout(latencyFillerTimer);
+                  playFillerIfSilent(fillerKeyForTool(toolName));
+                },
               );
 
-              // 🚀 SENTENCE-LEVEL STREAMING: start speaking first sentence immediately
+              // 🚀 PARALLEL ORDERED SENTENCE-LEVEL STREAMING
               const fullReplyText = await streamReplyWithSentencePipeline(
                 replyGenerator,
                 turnController,
                 "LLM",
+                () => {
+                  hasSpokenAudio = true;
+                  clearTimeout(latencyFillerTimer);
+                },
               );
+              clearTimeout(latencyFillerTimer);
 
               if (turnController.signal.aborted) {
                 console.log("[MediaStream] LLM generation aborted.");
@@ -642,7 +779,7 @@ export function handleMediaStream(ws: WebSocket) {
 
               if (fullReplyText) {
                 console.log(`[AI] Full reply: "${fullReplyText}"`);
-                saveCallTranscriptTurn(callSid, "ai", fullReplyText, turnIndex++).catch(() => {});
+                saveCallTranscriptTurn(callSid, "ai", fullReplyText, turnIndex++).catch(() => { });
                 broadcastTranscription(callSid, "ai", fullReplyText);
                 conversationHistory.push({ speaker: "ai", text: fullReplyText });
               }
@@ -672,7 +809,7 @@ export function handleMediaStream(ws: WebSocket) {
                 );
                 if (!callEnded) {
                   sendAudioToTwilio(ws, streamSid, pcmBuffer);
-                  saveCallTranscriptTurn(callSid, "ai", fallbackMsg, turnIndex++).catch(() => {});
+                  saveCallTranscriptTurn(callSid, "ai", fallbackMsg, turnIndex++).catch(() => { });
                 }
               } catch (speechErr) {
                 console.warn("[MediaStream] Fallback speech error:", speechErr);
@@ -698,7 +835,7 @@ export function handleMediaStream(ws: WebSocket) {
                 callerAccumulatedText = "";
                 callerTurnDebounceTimer = null;
                 handleCallerFinalUtterance(toProcess);
-              }, 350);
+              }, 130);
             },
             (err) => {
               console.warn(`[Deepgram] STT error (non-fatal, call continues): ${err?.message || err}`);
@@ -706,9 +843,11 @@ export function handleMediaStream(ws: WebSocket) {
             },
             (interimText: string) => {
               if (callEnded) return;
+              // Don't let initial "Hello?" interrupt first_message
+              if (Date.now() < greetingPhaseUntil && isGreetingOnly(interimText)) return;
               const words = interimText.trim().split(/\s+/).filter(Boolean);
-              if (words.length >= 3 && isAISpeaking) {
-                console.log(`[Caller] Interim interrupt with >= 3 words: "${interimText}"`);
+              if (isAISpeaking && (words.length >= 3 || hasStopIntent(interimText))) {
+                console.log(`[Caller] Interim interrupt: "${interimText}"`);
                 interruptAI(interimText);
               }
             },

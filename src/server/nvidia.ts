@@ -38,6 +38,7 @@ export async function* getAIReplyStream(
     tool_results?: any[];
   }[],
   signal?: AbortSignal,
+  onToolStart?: (toolName: string) => void,
 ): AsyncGenerator<string, void, unknown> {
-  yield* streamAIReplyWithFallback(assistant, tools, history, signal);
+  yield* streamAIReplyWithFallback(assistant, tools, history, signal, onToolStart);
 }

@@ -145,13 +145,28 @@ export async function handleSingleOutboundCall(req: AuthenticatedRequest, res: R
       return;
     }
 
-    const twilioCall = await twilioClient.calls.create({
+    const baseCallParams = {
       to: cleanNumber,
       from: fromNumber,
       url: `${publicBaseUrl}/webhooks/twilio/voice?assistant_id=${encodeURIComponent(assistantId)}&call_record_id=${encodeURIComponent(call.id)}&caller_name=${encodeURIComponent(caller_name || "")}&caller_phone=${encodeURIComponent(cleanNumber)}`,
-      statusCallback: `${publicBaseUrl}/webhooks/twilio/status`,
-      statusCallbackMethod: "POST",
-    });
+    };
+
+    let twilioCall;
+    try {
+      twilioCall = await twilioClient.calls.create({
+        ...baseCallParams,
+        statusCallback: `${publicBaseUrl}/webhooks/twilio/status`,
+        statusCallbackMethod: "POST",
+      });
+    } catch (callErr: any) {
+      const msg = String(callErr?.message || "").toLowerCase();
+      if (msg.includes("trial") || msg.includes("disallowed parameters")) {
+        console.warn("[SingleOutbound] Trial parameter restriction hit; retrying without statusCallback...");
+        twilioCall = await twilioClient.calls.create(baseCallParams);
+      } else {
+        throw callErr;
+      }
+    }
 
     console.log(`[SingleOutbound] Call SID: ${twilioCall.sid}`);
     res

@@ -524,63 +524,42 @@ function TelephonyBYOCSection({ settingsData }: { settingsData: any }) {
   const [showToken, setShowToken] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const { data: telephonyData } = useQuery({
+    queryKey: ["telephony-settings"],
+    queryFn: async () => {
+      const res = await apiFetch("/api/settings/telephony");
+      const { ok, data } = await safeJson(res);
+      return ok ? data : null;
+    },
+  });
+
   useEffect(() => {
-    if (!settingsData) return;
-    setProvider(settingsData.telephony_provider || "twilio");
-    setAccountSid(settingsData.telephony_account_sid || "");
-    setAuthToken(settingsData.telephony_auth_token || "");
-    setPhoneNumber(settingsData.telephony_phone_number || "");
-  }, [settingsData]);
+    const src = telephonyData || settingsData;
+    if (!src) return;
+    setProvider(src.telephony_provider || "twilio");
+    setAccountSid(src.telephony_account_sid || "");
+    setAuthToken(src.telephony_auth_token || "");
+    setPhoneNumber(src.telephony_phone_number || "");
+  }, [telephonyData, settingsData]);
 
   async function saveTelephony() {
     setSaving(true);
     try {
-      // 1. Update business_profiles for the authenticated tenant
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) throw new Error("Not logged in");
-
-      const { error: setErr } = await (supabase as any)
-        .from("business_profiles")
-        .update({
+      const res = await apiFetch("/api/settings/telephony", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           telephony_provider: provider,
           telephony_account_sid: accountSid.trim() || null,
           telephony_auth_token: authToken.trim() || null,
           telephony_phone_number: phoneNumber.trim() || null,
-        })
-        .eq("user_id", user.id);
-
-      if (setErr) throw setErr;
-
-      // 2. If a phone number is provided, automatically ensure it's registered in phone_numbers table
-      if (phoneNumber.trim()) {
-        const cleanNumber = phoneNumber.trim();
-        const { data: existing } = await (supabase as any)
-          .from("phone_numbers")
-          .select("id")
-          .eq("phone_number", cleanNumber)
-          .eq("user_id", user.id)
-          .maybeSingle();
-
-        if (!existing) {
-          // Fetch first assistant if available to link
-          const { data: firstAssistant } = await (supabase as any)
-            .from("assistants")
-            .select("id")
-            .eq("user_id", user.id)
-            .limit(1)
-            .maybeSingle();
-
-          await (supabase as any).from("phone_numbers").insert({
-            label: `${provider.toUpperCase()} Outbound Line`,
-            phone_number: cleanNumber,
-            provider: provider,
-            assistant_id: firstAssistant?.id || null,
-            user_id: user.id,
-          });
-        }
-      }
+        }),
+      });
+      const { ok, error } = await safeJson(res);
+      if (!ok) throw new Error(error || "Failed to save telephony credentials");
 
       qc.invalidateQueries({ queryKey: ["settings"] });
+      qc.invalidateQueries({ queryKey: ["telephony-settings"] });
       qc.invalidateQueries({ queryKey: ["phone_numbers"] });
       qc.invalidateQueries({ queryKey: ["phone-numbers"] });
       toast.success("Telephony credentials & phone line updated!");
@@ -612,6 +591,7 @@ function TelephonyBYOCSection({ settingsData }: { settingsData: any }) {
           <div className="flex gap-3">
             {[
               { id: "twilio", label: "Twilio Voice", desc: "PSTN calls & media stream" },
+              { id: "voicelink", label: "VoiceLink India", desc: "Indian DID & WebSocket voice" },
               { id: "plivo", label: "Plivo Voice", desc: "Global outbound calling" },
             ].map((p) => (
               <button
@@ -637,19 +617,31 @@ function TelephonyBYOCSection({ settingsData }: { settingsData: any }) {
         {/* Account SID / Auth ID */}
         <div className="space-y-1.5">
           <Label className="text-xs text-slate-400 uppercase tracking-wider font-semibold">
-            {provider === "plivo" ? "Plivo Auth ID" : "Twilio Account SID"}
+            {provider === "plivo"
+              ? "Plivo Auth ID"
+              : provider === "voicelink"
+                ? "VoiceLink Account / App ID"
+                : "Twilio Account SID"}
           </Label>
           <Input
             value={accountSid}
             onChange={(e) => setAccountSid(e.target.value)}
-            placeholder={provider === "plivo" ? "MAM..." : "AC..."}
+            placeholder={
+              provider === "plivo"
+                ? "MAM..."
+                : provider === "voicelink"
+                  ? "Your VoiceLink Account or App ID"
+                  : "AC..."
+            }
             className="bg-white/2 border-white/10 text-slate-100 font-mono text-sm placeholder:text-slate-600"
           />
         </div>
 
         {/* Auth Token */}
         <div className="space-y-1.5">
-          <Label className="text-xs text-slate-400 uppercase tracking-wider font-semibold">Auth Token</Label>
+          <Label className="text-xs text-slate-400 uppercase tracking-wider font-semibold">
+            {provider === "voicelink" ? "VoiceLink API Key" : "Auth Token"}
+          </Label>
           <div className="flex gap-2">
             <Input
               type={showToken ? "text" : "password"}

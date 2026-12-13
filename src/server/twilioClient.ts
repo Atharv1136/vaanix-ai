@@ -4,7 +4,7 @@ import { supabaseAdmin } from "./supabase";
 const db = supabaseAdmin as any;
 
 export interface TelephonyCredentials {
-  provider: "twilio" | "plivo" | "custom";
+  provider: "twilio" | "plivo" | "voicelink" | "custom";
   accountSid: string;
   authToken: string;
   phoneNumber: string;
