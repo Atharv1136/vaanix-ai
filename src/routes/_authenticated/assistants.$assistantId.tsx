@@ -547,7 +547,11 @@ function AssistantBuilder() {
 
   const currentLanguage = formData?.language || "en-US";
   const baseVoices = VOICES_BY_LANGUAGE[currentLanguage] || VOICES_BY_LANGUAGE["en-US"];
-  const customVoicesList = Array.isArray(customVoicesData?.voices) ? customVoicesData.voices : [];
+  const fallbackClonedVoices = [
+    { provider: "voxcpm", value: "voxcpm:atharv_voice", label: "Atharv Voice (Cloned .pt)", gender: "Cloned" },
+  ];
+  const apiCustomVoices = Array.isArray(customVoicesData?.voices) ? customVoicesData.voices : [];
+  const customVoicesList = apiCustomVoices.length > 0 ? apiCustomVoices : fallbackClonedVoices;
   const voicesForLanguage = [...baseVoices, ...customVoicesList];
   const isSaving = saveMutation.isPending;
 
