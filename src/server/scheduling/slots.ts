@@ -21,6 +21,41 @@ export interface SlotQuery {
 const DAYS_MAP = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 /**
+ * Parses 12h ("10:00 AM", "07:00 PM") or 24h ("10:00", "19:00") time strings safely.
+ */
+function parseTimeTo24h(timeStr: string): { hour: number; minute: number } | null {
+  if (!timeStr) return null;
+  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
+  if (!match) return null;
+
+  let hour = parseInt(match[1], 10);
+  const minute = parseInt(match[2], 10);
+  const meridiem = match[3]?.toUpperCase();
+
+  if (Number.isNaN(hour) || Number.isNaN(minute) || minute < 0 || minute > 59) return null;
+
+  if (meridiem === "PM" && hour < 12) hour += 12;
+  else if (meridiem === "AM" && hour === 12) hour = 0;
+
+  if (hour < 0 || hour > 23) return null;
+  return { hour, minute };
+}
+
+/**
+ * Returns timezone offset in minutes (e.g. +330 for Asia/Kolkata).
+ */
+function getTimezoneOffsetMinutes(timezone: string): number {
+  try {
+    const now = new Date();
+    const utcDate = new Date(now.toLocaleString("en-US", { timeZone: "UTC" }));
+    const tzDate = new Date(now.toLocaleString("en-US", { timeZone: timezone }));
+    return Math.round((tzDate.getTime() - utcDate.getTime()) / 60000);
+  } catch {
+    return 330; // Default IST (+05:30)
+  }
+}
+
+/**
  * Computes available booking slots for a given tenant, date, and service/resource.
  * Respects business profile working hours, lunch break, resource time-off, and existing appointments.
  */
@@ -35,6 +70,7 @@ export async function getAvailableSlots(query: SlotQuery): Promise<AvailableSlot
     .maybeSingle();
 
   const timezone = profile?.timezone || "Asia/Kolkata";
+  const tzOffsetMs = getTimezoneOffsetMinutes(timezone) * 60 * 1000;
 
   // Parse target date and find day of week
   const [year, month, day] = date.split("-").map(Number);
@@ -108,9 +144,10 @@ export async function getAvailableSlots(query: SlotQuery): Promise<AvailableSlot
   const availableSlots: AvailableSlot[] = [];
   const nowMs = Date.now();
 
-  // Helper to format 24h string to 12h display
+  // Helper to format UTC timestamp as 12h local time in the tenant's timezone
   const formatTime = (isoString: string) => {
-    const d = new Date(isoString);
+    const localMs = new Date(isoString).getTime() + tzOffsetMs;
+    const d = new Date(localMs);
     let hours = d.getUTCHours();
     const minutes = d.getUTCMinutes().toString().padStart(2, "0");
     const ampm = hours >= 12 ? "PM" : "AM";
@@ -121,11 +158,16 @@ export async function getAvailableSlots(query: SlotQuery): Promise<AvailableSlot
 
   // Generate candidate slots per shift
   for (const shift of dayShifts) {
-    const [shiftStartH, shiftStartM] = shift[0].split(":").map(Number);
-    const [shiftEndH, shiftEndM] = shift[1].split(":").map(Number);
+    const startParsed = parseTimeTo24h(shift[0]);
+    const endParsed = parseTimeTo24h(shift[1]);
+    if (!startParsed || !endParsed) continue;
 
-    const shiftStartTime = new Date(`${date}T${shiftStartH.toString().padStart(2, "0")}:${shiftStartM.toString().padStart(2, "0")}:00.000Z`).getTime();
-    const shiftEndTime = new Date(`${date}T${shiftEndH.toString().padStart(2, "0")}:${shiftEndM.toString().padStart(2, "0")}:00.000Z`).getTime();
+    // Convert tenant local HH:MM on `date` to UTC epoch ms
+    const shiftStartTime =
+      Date.UTC(year, month - 1, day, startParsed.hour, startParsed.minute, 0, 0) - tzOffsetMs;
+    const shiftEndTime =
+      Date.UTC(year, month - 1, day, endParsed.hour, endParsed.minute, 0, 0) - tzOffsetMs;
+    if (shiftEndTime <= shiftStartTime) continue;
 
     const slotStepMs = 30 * 60 * 1000; // 30-min increments
     const slotDurationMs = durationMinutes * 60 * 1000;

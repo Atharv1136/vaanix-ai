@@ -1,16 +1,14 @@
 import { getElevenLabsVoiceStream, linearPCMToMulaw } from "../elevenlabs";
 
-export type FillerKey = "thinking" | "ack" | "booking" | "checking";
+export type FillerKey = "ack" | "booking" | "checking";
 
 const EN_FILLERS: Record<FillerKey, string> = {
-  thinking: "Umm, one moment.",
   ack: "Okay, got it.",
   booking: "Okay, let me book that for you.",
   checking: "Sure, let me check that.",
 };
 
 const HI_FILLERS: Record<FillerKey, string> = {
-  thinking: "हम्म, एक सेकंड।",
   ack: "जी, ठीक है।",
   booking: "ठीक है, मैं अभी बुक कर रही हूँ।",
   checking: "जी, मैं अभी चेक कर रही हूँ।",
@@ -44,7 +42,7 @@ export function getCachedFillerMulaw(
  * Safe to call fire-and-forget at call start.
  */
 export function warmFillerCache(voiceId?: string, language?: string): void {
-  const keys: FillerKey[] = ["thinking", "ack", "booking", "checking"];
+  const keys: FillerKey[] = ["ack", "booking", "checking"];
 
   for (const key of keys) {
     const ck = cacheKey(key, voiceId, language);

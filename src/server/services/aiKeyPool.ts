@@ -368,7 +368,18 @@ export async function* streamAIReplyWithFallback(
 ): AsyncGenerator<string, void, unknown> {
   const candidateKeys = await getCandidateKeys(undefined, (assistant as any)?.user_id);
 
+  const nowIstDate = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const nowIstWeekday = new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", weekday: "long" });
+  const nowIstTime = new Date().toLocaleTimeString("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+
   const systemPrompt = `${assistant.system_prompt}
+
+[CURRENT DATE & TIME: ${nowIstWeekday}, ${nowIstDate}, ${nowIstTime} (IST +05:30). Always resolve relative dates like "today", "tomorrow", or "next Sunday" relative to ${nowIstDate}.]
 
 CRITICAL VOICE CONVERSATION INSTRUCTIONS:
 1. LIVE TELEPHONE CALL: Keep your reply to 1-2 short, natural sentences maximum. Be direct, conversational, and polite. Do NOT use markdown, bullet points, or numbered lists — your reply will be spoken aloud immediately.
@@ -381,7 +392,7 @@ CRITICAL VOICE CONVERSATION INSTRUCTIONS:
 4. DIGIT & NUMBER FORMATTING:
    - When speaking any phone number or code, NEVER use commas, semicolons, dashes, or periods between individual digits (NEVER "9, 8, 7, 6" or "9; 8; 7").
    - Speak digits smoothly in natural pairs or whole numbers without punctuation (e.g. "98 20 12 34 56").
-5. BOOKING COMPLETION: When you have the requested service, date, time, and name, call 'book_appointment' to confirm the booking in the system.
+5. BOOKING COMPLETION: When you have the requested service, date, time, and name, call 'book_appointment' immediately (with ISO timestamp in +05:30 IST, e.g. ${nowIstDate}T10:00:00+05:30) without doing extra availability loops. If checking availability, call 'check_availability' at most once for the requested date.
 6. NATURAL CONVERSATIONAL FLOW: Start confirmations or transitions naturally like a human (e.g. "Okay, sure!", "Got it!", "Alright, let me check that.") and keep sentences short so the first spoken clause starts immediately.`;
 
   // All built-in and domain actions available to conversational voice AI

@@ -35,16 +35,18 @@ export async function executeCheckAvailability(
       spokenMessage = `We have open slots on ${targetDate} at ${topTimes}. Which time works best for you?`;
     }
 
-    // Log action run
-    await db.from("action_runs").insert({
-      user_id: userId,
-      call_id: callId || null,
-      action_name: "check_availability",
-      input_payload: params,
-      output_payload: { count: slots.length, slots: slots.slice(0, 8) },
-      status: "success",
-      latency_ms: Date.now() - startTime,
-    });
+    // Log action run asynchronously so we don't block the voice response
+    Promise.resolve(
+      db.from("action_runs").insert({
+        user_id: userId,
+        call_id: callId || null,
+        action_name: "check_availability",
+        input_payload: params,
+        output_payload: { count: slots.length, slots: slots.slice(0, 8) },
+        status: "success",
+        latency_ms: Date.now() - startTime,
+      }),
+    ).catch(() => {});
 
     return {
       success: true,
@@ -125,32 +127,41 @@ export async function executeBookAppointment(
       throw insertErr;
     }
 
-    // Queue confirmation SMS in messages table
-    const timeString = startDt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
-    const dateString = startDt.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    // Queue confirmation SMS & action log asynchronously so voice confirmation is instant
+    const timeString = startDt.toLocaleTimeString("en-US", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    });
+    const dateString = startDt.toLocaleDateString("en-US", {
+      timeZone: "Asia/Kolkata",
+      month: "short",
+      day: "numeric",
+    });
     const confirmationText = `Hi ${params.customer_name}, your appointment is confirmed for ${dateString} at ${timeString}. Reply CANCEL if you need to reschedule.`;
 
-    await db.from("messages").insert({
-      user_id: userId,
-      recipient_phone: params.customer_phone,
-      content: confirmationText,
-      channel: "sms",
-      direction: "outbound",
-      status: "sent",
-      call_id: callId || null,
-      appointment_id: appointment.id,
-    });
-
-    // Log action run
-    await db.from("action_runs").insert({
-      user_id: userId,
-      call_id: callId || null,
-      action_name: "book_appointment",
-      input_payload: params,
-      output_payload: { appointmentId: appointment.id },
-      status: "success",
-      latency_ms: Date.now() - startTime,
-    });
+    Promise.all([
+      db.from("messages").insert({
+        user_id: userId,
+        recipient_phone: params.customer_phone,
+        content: confirmationText,
+        channel: "sms",
+        direction: "outbound",
+        status: "sent",
+        call_id: callId || null,
+        appointment_id: appointment.id,
+      }),
+      db.from("action_runs").insert({
+        user_id: userId,
+        call_id: callId || null,
+        action_name: "book_appointment",
+        input_payload: params,
+        output_payload: { appointmentId: appointment.id },
+        status: "success",
+        latency_ms: Date.now() - startTime,
+      }),
+    ]).catch(() => {});
 
     const spokenMessage = `Your appointment has been successfully booked for ${dateString} at ${timeString}. A confirmation message has been sent to your phone.`;
 

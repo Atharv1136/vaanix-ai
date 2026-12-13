@@ -743,11 +743,6 @@ export function handleMediaStream(ws: WebSocket) {
                 }
               };
 
-              // If LLM takes > 750ms before first spoken audio, play a subtle natural filler ("Umm, one moment.")
-              const latencyFillerTimer = setTimeout(() => {
-                playFillerIfSilent("thinking");
-              }, 750);
-
               const replyGenerator = getAIReplyStream(
                 assistant,
                 tools,
@@ -755,7 +750,6 @@ export function handleMediaStream(ws: WebSocket) {
                 turnController.signal,
                 (toolName) => {
                   // Instant feedback for scheduling / DB tools so caller never hears dead silence
-                  clearTimeout(latencyFillerTimer);
                   playFillerIfSilent(fillerKeyForTool(toolName));
                 },
               );
@@ -767,10 +761,8 @@ export function handleMediaStream(ws: WebSocket) {
                 "LLM",
                 () => {
                   hasSpokenAudio = true;
-                  clearTimeout(latencyFillerTimer);
                 },
               );
-              clearTimeout(latencyFillerTimer);
 
               if (turnController.signal.aborted) {
                 console.log("[MediaStream] LLM generation aborted.");
