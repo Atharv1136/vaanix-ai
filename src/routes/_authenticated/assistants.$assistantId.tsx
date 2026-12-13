@@ -92,10 +92,11 @@ const VOICES_BY_LANGUAGE: Record<string, { provider: string; value: string; labe
 };
 
 const PROVIDER_BADGE: Record<string, { label: string; color: string }> = {
-  deepgram:   { label: "Deepgram",   color: "#13EF93" },
-  edge:       { label: "Edge TTS",   color: "#00A4EF" },
-  elevenlabs: { label: "ElevenLabs", color: "#FF6B35" },
-  neets:      { label: "Neets",      color: "#9B59B6" },
+  deepgram:   { label: "Deepgram",      color: "#13EF93" },
+  edge:       { label: "Edge TTS",      color: "#00A4EF" },
+  elevenlabs: { label: "ElevenLabs",    color: "#FF6B35" },
+  neets:      { label: "Neets",         color: "#9B59B6" },
+  voxcpm:     { label: "VoxCPM2 Clone", color: "#F59E0B" },
 };
 
 
@@ -495,6 +496,48 @@ function AssistantBuilder() {
     setEditingAnswer(qa.answer);
   };
 
+  const { data: customVoicesData, refetch: refetchCustomVoices } = useQuery({
+    queryKey: ["custom-voices"],
+    queryFn: async () => {
+      const res = await apiFetch("/api/voices/custom");
+      const { ok, data } = await safeJson(res);
+      return ok ? data : { voices: [], serviceOnline: false, serviceUrl: "" };
+    },
+    staleTime: 10_000,
+  });
+
+  const [voxCpmUrl, setVoxCpmUrl] = useState("");
+  const [savingVoxCpm, setSavingVoxCpm] = useState(false);
+
+  useEffect(() => {
+    if (customVoicesData?.serviceUrl && !voxCpmUrl) {
+      setVoxCpmUrl(customVoicesData.serviceUrl);
+    }
+  }, [customVoicesData?.serviceUrl]);
+
+  async function saveVoxCpmUrl() {
+    setSavingVoxCpm(true);
+    try {
+      const res = await apiFetch("/api/settings/voxcpm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: voxCpmUrl.trim() }),
+      });
+      const { ok, data, error } = await safeJson(res);
+      if (!ok) throw new Error(error || "Failed to update VoxCPM2 URL");
+      await refetchCustomVoices();
+      if (data?.online) {
+        toast.success(`VoxCPM2 connected (${data.device || "GPU"})!`);
+      } else {
+        toast.warning("URL saved, but VoxCPM2 server is not reachable yet.");
+      }
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setSavingVoxCpm(false);
+    }
+  }
+
   if (isLoading || !formData)
     return (
       <div className="flex h-[50vh] items-center justify-center">
@@ -503,7 +546,9 @@ function AssistantBuilder() {
     );
 
   const currentLanguage = formData?.language || "en-US";
-  const voicesForLanguage = VOICES_BY_LANGUAGE[currentLanguage] || VOICES_BY_LANGUAGE["en-US"];
+  const baseVoices = VOICES_BY_LANGUAGE[currentLanguage] || VOICES_BY_LANGUAGE["en-US"];
+  const customVoicesList = Array.isArray(customVoicesData?.voices) ? customVoicesData.voices : [];
+  const voicesForLanguage = [...baseVoices, ...customVoicesList];
   const isSaving = saveMutation.isPending;
 
   async function playVoicePreview(voiceId: string) {
@@ -705,6 +750,44 @@ function AssistantBuilder() {
                 );
               })}
             </div>
+
+            {customVoicesList.length > 0 && (
+              <div className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-amber-400">
+                    VoxCPM2 Colab / GPU Server URL
+                  </span>
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                      customVoicesData?.serviceOnline
+                        ? "bg-emerald-500/15 text-emerald-400"
+                        : "bg-slate-500/15 text-slate-400"
+                    }`}
+                  >
+                    {customVoicesData?.serviceOnline ? "● Connected" : "○ Offline"}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <Input
+                    value={voxCpmUrl}
+                    onChange={(e) => setVoxCpmUrl(e.target.value)}
+                    placeholder="https://xxxx.trycloudflare.com"
+                    className="h-8 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={saveVoxCpmUrl}
+                    disabled={savingVoxCpm}
+                    className="h-8 px-3 rounded-md text-xs font-medium bg-secondary hover:bg-secondary/80 text-secondary-foreground transition-colors disabled:opacity-50"
+                  >
+                    {savingVoxCpm ? <Loader2 className="w-3 h-3 animate-spin" /> : "Connect"}
+                  </button>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  Paste the temporary tunnel URL from Google Colab whenever you start a new session — no .env edit or restart needed.
+                </p>
+              </div>
+            )}
           </div>
         </SectionCard>
 

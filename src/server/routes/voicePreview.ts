@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { getEdgeTtsAudio, EDGE_VOICES, PREVIEW_PHRASES } from "../edgeTts";
+import { getVoxCpmAudio, isVoxCpmVoice } from "../voxcpm";
 
 export const voicePreviewRouter = Router();
 
@@ -18,6 +19,26 @@ voicePreviewRouter.get("/api/voice-preview", async (req: Request, res: Response)
 
   if (!voice_id) {
     return res.status(400).json({ error: "voice_id is required" });
+  }
+
+  if (isVoxCpmVoice(voice_id)) {
+    const lang = language || "en-US";
+    const sampleText = text || PREVIEW_PHRASES[lang] || PREVIEW_PHRASES["en-US"];
+    try {
+      const pcmBuffer = await getVoxCpmAudio(sampleText, voice_id);
+      const wavBuffer = addWavHeader(pcmBuffer, 8000, 1, 16);
+      res.set({
+        "Content-Type": "audio/wav",
+        "Content-Length": wavBuffer.length,
+        "Cache-Control": "no-store",
+      });
+      return res.send(wavBuffer);
+    } catch (err: any) {
+      console.error("[VoicePreview] VoxCPM2 error:", err.message);
+      return res.status(503).json({
+        error: `VoxCPM2 service unavailable (${err.message}). Start python/voxcpm_service.py on port 8001.`,
+      });
+    }
   }
 
   const isEdgeVoice = EDGE_VOICES.some((v) => v.voiceId === voice_id);

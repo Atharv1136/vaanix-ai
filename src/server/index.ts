@@ -50,6 +50,13 @@ import {
 } from "./routes/assistantQas";
 import { voicePreviewRouter } from "./routes/voicePreview";
 import {
+  listVoxCpmVoices,
+  isVoxCpmServiceHealthy,
+  getVoxCpmHealth,
+  getVoxCpmServiceUrl,
+  setRuntimeVoxCpmUrl,
+} from "./voxcpm";
+import {
   handleBulkCampaignStart,
   handleBulkCampaignPause,
   handleBulkCampaignResume,
@@ -261,6 +268,31 @@ app.get("/api/analytics/key-pool-stats", requireUser, handleGetKeyPoolStats);
 
 // Voice preview (no auth needed — just sample audio)
 app.use(voicePreviewRouter);
+
+// Custom cloned VoxCPM2 voices (scans Voices/*.pt)
+app.get("/api/voices/custom", async (_req, res) => {
+  const voices = listVoxCpmVoices();
+  const serviceOnline = await isVoxCpmServiceHealthy();
+  res.json({ voices, serviceOnline, serviceUrl: getVoxCpmServiceUrl() });
+});
+
+// Dynamic VoxCPM2 Colab/GPU URL (no .env restart needed)
+app.get("/api/settings/voxcpm", requireUser, async (_req, res) => {
+  const health = await getVoxCpmHealth();
+  res.json({ url: getVoxCpmServiceUrl(), ...health });
+});
+
+app.post("/api/settings/voxcpm", requireUser, async (req, res) => {
+  const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+  if (rawUrl && !/^https?:\/\//i.test(rawUrl)) {
+    res.status(400).json({ error: "URL must start with http:// or https://" });
+    return;
+  }
+  const activeUrl = setRuntimeVoxCpmUrl(rawUrl);
+  const health = await getVoxCpmHealth();
+  console.log(`[VoxCPM] Runtime URL updated to ${activeUrl} (online=${health.online})`);
+  res.json({ url: activeUrl, ...health });
+});
 
 // ── Frontend Static Assets & SSR Page Proxy ──────────────────────────────
 const staticDir = path.join(process.cwd(), ".output", "public");

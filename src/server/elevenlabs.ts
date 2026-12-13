@@ -1,7 +1,9 @@
 import { getEdgeTtsAudio, isEdgeVoice } from "./edgeTts";
+import { getVoxCpmAudio, isVoxCpmVoice } from "./voxcpm";
 
 /**
  * Unified TTS function. Routes to the best available provider:
+ * 0. VoxCPM2 (.pt cloned voice) — if voiceId starts with "voxcpm:"
  * 1. Edge TTS (Microsoft) — if it's an Edge voice (free, no API key, excellent quality)
  * 2. ElevenLabs — if ELEVENLABS_API_KEY present and ElevenLabs voice ID
  * 3. Neets — if NEETS_API_KEY present and Neets voice ID
@@ -16,6 +18,18 @@ export async function getElevenLabsVoiceStream(
   const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || "";
   const NEETS_API_KEY = process.env.NEETS_API_KEY || "";
   const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY || "";
+
+  // 0. VoxCPM2 Cloned Voice (.pt prompt_cache via Python microservice)
+  if (voiceId && isVoxCpmVoice(voiceId)) {
+    console.log(`[TTS] Requesting VoxCPM2 cloned voice: ${voiceId}`);
+    try {
+      const buffer = await getVoxCpmAudio(text, voiceId, signal);
+      if (buffer.length > 0) return buffer;
+    } catch (err: any) {
+      if (err.name === "AbortError" || signal?.aborted) throw err;
+      console.warn(`[TTS] VoxCPM2 failed (${err.message}). Falling back...`);
+    }
+  }
 
   // 1. Microsoft Edge TTS — free, no API key, supports Hindi/Marathi Neural voices
   if (voiceId && isEdgeVoice(voiceId)) {
